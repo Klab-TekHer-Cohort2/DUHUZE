@@ -1,78 +1,100 @@
+"""
+Duhuze Conversational Engine — warm, human-like, farmer-led Kinyarwanda advisor.
+
+Key design principles:
+1. Farmer-led Q&A: Never interrogate the farmer with rigid checklists. Let the
+   farmer ask any question according to the service they want, and answer fast.
+2. Full backend access: Reads providers, provider_services, provider_reviews,
+   referral_contacts, subsidy_prices, program_services, weather, and soil data.
+3. Informed connection: Shares clear service, pricing, terms, and verification
+   details BEFORE connecting the farmer to a provider.
+4. Natural Kinyarwanda speech: Produces both rich display text (`reply`) and
+   clean spoken Kinyarwanda (`last_spoken_reply`) with Kinyarwanda company names
+   and spoken phone digits for DeepKIN FlexTTS.
+"""
+
+from __future__ import annotations
+
 import re
 
 from app.db import get_conn
-from app.matching import match_providers
-from app.ai.understanding import service_to_kinyarwanda, understand_request
+from app.ai.kinyarwanda_speech import (
+    company_name_to_kinyarwanda,
+    to_spoken_kinyarwanda,
+)
+from app.ai.knowledge import (
+    describe_provider_details_rw,
+    ensure_database_seeded,
+    find_provider_in_message,
+    get_all_provider_names,
+    get_program_services,
+    get_providers_for_service,
+    get_referral_contacts,
+    get_subsidy_prices,
+)
 from app.ai.text_utils import clean, matches, parse_number
+from app.ai.understanding import (
+    SECTORS,
+    detect_topics,
+    service_to_kinyarwanda,
+    understand_request,
+)
 
 
+# Preserved for backward compatibility with any external imports.
 SERVICE_QUESTIONS = {
     "Land Preparation": [
         ("sector", "Muri akahe karere n'umurenge muherereyemo?"),
-        ("farm_size", "Ufite ubuso bungana na hegitari zingahe?"),
-        ("land_type", "Ukeneye guhingisha imashini cyangwa ubundi buryo?"),
-        ("date", "Ni ryari wifuza ko umurima wawe utegurwa?")
     ],
-
     "Seeds and Fertilizers": [
         ("crop", "Ni ikihe gihingwa ushaka guhinga?"),
         ("sector", "Muri akahe karere n'umurenge muherereyemo?"),
-        ("season", "Ni ikihe gihembwe cy'ihinga uteganya?"),
-        ("nkunganire", "Urashaka ibicuruzwa bya Nkunganire cyangwa ibisanzwe?"),
-        ("quantity", "Ukeneye imbuto cyangwa ifumbire bingana iki?")
     ],
-
     "Irrigation Services": [
         ("sector", "Muri akahe karere n'umurenge muherereyemo?"),
-        ("farm_size", "Ufite ubuso bungana na hegitari zingahe?"),
-        ("water_source", "Amazi yo kuhira uyakura he?"),
-        ("irrigation_type", "Ukeneye gushyirirwaho irrigation system cyangwa kuyisana?")
     ],
-
     "Pest and Disease Control": [
         ("crop", "Ni ikihe gihingwa gifite ikibazo?"),
-        ("problem", "Ni ibihe bimenyetso cyangwa indwara wabonye ku gihingwa?"),
-        ("sector", "Muri akahe karere n'umurenge muherereyemo?"),
-        ("extent", "Ikibazo cyageze ku buso bungana iki?")
     ],
-
     "Harvesting Services": [
         ("crop", "Ni ikihe gihingwa ushaka gusarura?"),
-        ("sector", "Muri akahe karere n'umurenge muherereyemo?"),
-        ("farm_size", "Ufite ubuso bungana na hegitari zingahe?"),
-        ("quantity", "Uteganya gusarura umusaruro ungana iki?"),
-        ("date", "Uzifuza gusarura ryari?")
     ],
-
     "Post-Harvest Services": [
         ("crop", "Ni ikihe gihingwa wasaruye?"),
-        ("quantity", "Umusaruro wawe ungana iki?"),
-        ("post_harvest_type", "Ukeneye kumisha, kubika, gutunganya cyangwa gupakira umusaruro?"),
-        ("sector", "Umusaruro wawe uri mu wuhe murenge?")
     ],
-
     "Transportation and Market Services": [
         ("crop", "Ni uwuhe musaruro ushaka gutwara?"),
-        ("quantity", "Umusaruro ungana iki?"),
-        ("origin", "Umusaruro uri hehe ubu?"),
-        ("destination", "Urashaka ko ujyanwa hehe?"),
-        ("date", "Urashaka ko utwarwa ryari?")
-    ]
+    ],
+}
+
+_CROP_RW = {
+    "Maize": "ibigori",
+    "Beans": "ibishyimbo",
+    "Soybean": "soya",
+    "Irish potato": "ibirayi",
+    "Cassava": "imyumbati",
+    "Rice": "umuceri",
+    "Wheat": "ingano",
 }
 
 
+def _crop_rw(crop: str | None) -> str:
+    if not crop:
+        return ""
+    return _CROP_RW.get(crop, crop)
+
+
 class ConversationManager:
-
     def __init__(self):
-
-        self.service = None
-        self.answers = {}
-        self.questions = []
+        ensure_database_seeded()
+        self.service: str | None = None
+        self.answers: dict = {}
+        self.questions: list = []
         self.current_question = 0
         self.started = False
 
-        self.matched_providers = []
-        self.selected_provider = None
+        self.matched_providers: list[dict] = []
+        self.selected_provider: dict | None = None
 
         self.waiting_for_provider_choice = False
         self.waiting_for_connection_consent = False
@@ -80,97 +102,56 @@ class ConversationManager:
         self.waiting_for_service_completion = False
         self.waiting_for_followup = False
 
-        self.referral_contact = None
+        self.referral_contact: dict | None = None
+        self.review_step: str | None = None
+        self.review_data: dict = {}
 
-        self.review_step = None
-        self.review_data = {}
-
-        # This flag can later be used by the telephone integration.
         self.end_requested = False
+        self.last_spoken_reply: str | None = None
+        self.history: list[tuple[str, str]] = []
 
-    def start(self):
+    def _finalize_reply(
+        self,
+        reply: str,
+        spoken_override: str | None = None,
+        extra_names: list[str] | None = None,
+    ) -> str:
+        """Prepare both display reply and natural spoken Kinyarwanda reply."""
+        if extra_names is None:
+            from app.ai import knowledge as _k
 
+            if _k._provider_names_cache is not None:
+                extra_names = _k._provider_names_cache
+            else:
+                conn = get_conn()
+                try:
+                    extra_names = get_all_provider_names(conn)
+                finally:
+                    conn.close()
+
+        spoken_source = spoken_override if spoken_override is not None else reply
+        self.last_spoken_reply = to_spoken_kinyarwanda(
+            spoken_source,
+            extra_provider_names=extra_names,
+        )
+        self.history.append(("duhuze", reply))
+        return reply
+
+    def start(self) -> str:
         self.started = True
         self.end_requested = False
-
-        return (
+        greeting = (
             "Muraho neza! Murakaza neza kuri Duhuze. "
-            "Nishimiye kubafasha uyu munsi. "
-            "Ni iyihe serivise y'ubuhinzi mwifuza?"
+            "Ndi hano ngo mbafashe nk'umujyanama wanyu mu buhinzi. "
+            "Mumbwire serivise mukeneye cyangwa ikibazo mufite uyu munsi."
         )
+        return self._finalize_reply(greeting, greeting)
 
     # --------------------------------------------------
-    # GENERAL CONVERSATION HELPERS
+    # INTENT & MESSAGE HELPERS
     # --------------------------------------------------
 
-    def _looks_like_question(self, message):
-        q = (message or "").lower().strip()
-        if "?" in q:
-            return True
-        question_markers = [
-            "ese", "nde", "iki", "angahe", "hehe", "ryari", "gute",
-            "igiciro", "ibiciro", "ibikoresho", "ubumenyi", "ubushobozi",
-            "telefoni", "nimero", "yagenzuwe", "amanota", "ibitekerezo",
-            "akorera", "sobanura", "mubwire", "mumbwire", "bishoboka",
-        ]
-        return any(w in q for w in question_markers)
-
-    def _answer_provider_question(self, message):
-        """Answer a farmer's question using all stored provider/service details."""
-        if not self.matched_providers:
-            return (
-                "Nta makuru y'abatanga serivise turabona ubu. "
-                "Mubwire serivise mukeneye kugira ngo mbafashe."
-            )
-
-        q = (message or "").lower()
-        target = self.selected_provider
-        if target is None:
-            num = parse_number(message)
-            if num is not None:
-                idx = int(num) - 1
-                if 0 <= idx < len(self.matched_providers):
-                    target = self.matched_providers[idx]
-        if target is None:
-            for p in self.matched_providers:
-                if p.get("name") and p["name"].lower() in q:
-                    target = p
-                    break
-        if target is None:
-            target = self.matched_providers[0]
-
-        name = target["name"]
-        parts = [f"Ku bijyanye na {name}:"]
-
-        if target.get("price") is not None:
-            unit = target.get("price_unit") or ""
-            parts.append(f"Igiciro ni {target['price']:,.0f} {unit}.")
-        else:
-            parts.append("Igiciro kizwi neza muzakivugana na we kuri telefoni.")
-
-        if target.get("price_notes"):
-            parts.append(f"Andi makuru ku giciro: {target['price_notes']}.")
-        if target.get("qualifications"):
-            parts.append(f"Ubumenyi n'ibyangombwa: {target['qualifications']}.")
-        if target.get("equipment"):
-            parts.append(f"Ibikoresho afite: {target['equipment']}.")
-        if target.get("capacity"):
-            parts.append(f"Ubushobozi afite: {target['capacity']}.")
-        if target.get("phone"):
-            parts.append(f"Nimero ye ya telefoni ni {target['phone']}.")
-        if target.get("verified"):
-            parts.append("Amakuru ye yaragenzuwe.")
-
-        parts.append(
-            "Ese mufite ikindi kibazo, cyangwa muhisemo uyu utanga serivise? "
-            "Mushobora kuvuga nimero ye, urugero rimwe."
-        )
-        return " ".join(parts)
-
-    def _is_end_request(self, message):
-
-        answer = message.lower().strip()
-
+    def _is_end_request(self, message: str) -> bool:
         end_phrases = [
             "murabeho",
             "murabeho neza",
@@ -182,1028 +163,765 @@ class ConversationManager:
             "ndagiye",
             "turarangije",
             "byarangiye",
-            "ndashaka gusoza"
+            "ndashaka gusoza",
+            "oya nta kindi",
+            "nta kindi murakoze",
         ]
-
         return matches(message, end_phrases)
 
-    def _prompt_followup(self):
-
-        self.waiting_for_followup = True
-
-        return (
-            "Ese hari ikindi twabafasha? "
-            "Mushobora kutubwira indi serivise mukeneye "
-            "cyangwa mukatubaza ibindi bijyanye n'ubuhinzi."
-        )
-
-    def _reset_request(self):
-
-        self.service = None
-        self.answers = {}
-        self.questions = []
-        self.current_question = 0
-
-        self.matched_providers = []
-        self.selected_provider = None
-
-        self.waiting_for_provider_choice = False
-        self.waiting_for_connection_consent = False
-        self.waiting_for_referral_consent = False
-        self.waiting_for_service_completion = False
-
-        self.referral_contact = None
-
-        self.review_step = None
-        self.review_data = {}
-
-        self.waiting_for_followup = False
-
-    def _is_courtesy_message(self, message):
-
-        answer = message.lower().strip()
-
+    def _is_courtesy_message(self, message: str) -> bool:
         courtesy_phrases = [
             "murakoze",
             "namwe murakoze",
             "murakoze cyane",
             "urakoze",
             "namwe",
-            "oya",
             "oya murakoze",
             "ntakindi",
             "nta kindi",
             "ntacyo",
-            "oya nta kindi",
-            "no",
-            "thanks"
+            "thanks",
         ]
-
         return matches(message, courtesy_phrases)
+
+    def _reset_request(self) -> None:
+        self.service = None
+        self.answers = {}
+        self.questions = []
+        self.current_question = 0
+        self.matched_providers = []
+        self.selected_provider = None
+        self.waiting_for_provider_choice = False
+        self.waiting_for_connection_consent = False
+        self.waiting_for_referral_consent = False
+        self.waiting_for_service_completion = False
+        self.referral_contact = None
+        self.review_step = None
+        self.review_data = {}
+        self.waiting_for_followup = False
 
     # --------------------------------------------------
     # MAIN MESSAGE PROCESSING
     # --------------------------------------------------
 
-    def process_message(self, message):
-
-        message = message.strip()
-
+    def process_message(self, message: str) -> str:
+        message = (message or "").strip()
         if not message:
-            return "Mbabarira, mwongere mutubwire."
+            return self._finalize_reply("Mbabarira, sinumvise neza. Mwongere mumbwire ikibazo cyanyu.")
 
-        # 1. Farmer clearly requests to end the conversation.
+        self.history.append(("farmer", message))
+
+        # 1. Explicit goodbye / end conversation
         if self._is_end_request(message):
-
             self.end_requested = True
             self.waiting_for_followup = False
-
-            return (
-                "Murakoze gukoresha Duhuze. "
-                "Twishimiye ko twabashije kubafasha. "
-                "Mugire umunsi mwiza!"
+            return self._finalize_reply(
+                "Murakoze cyane kuvugana na Duhuze. Twishimiye kubafasha, mugire umunsi mwiza n'umusaruro mwiza!"
             )
 
         self.end_requested = False
 
-        # 2. Continue after a completed request.
-        if self.waiting_for_followup:
-
-            if self._is_courtesy_message(message):
-
-                return (
-                    "Nta kibazo. Murakoze namwe. "
-                    "Duhuze iracyahari kugira ngo ibafashe. "
-                    "Niba hari indi serivise mukeneye, "
-                    "mushobora kuyitubwira."
-                )
-
-            if matches(message, [
-                "yego",
-                "yes",
-                "ego",
-                "ndifuza",
-                "ndabishaka"
-            ]):
-
-                self.waiting_for_followup = False
-                self._reset_request()
-
-                return (
-                    "Ni byiza. Tubwire serivise nshya "
-                    "y'ubuhinzi mukeneye."
-                )
-
-            # A new request starts a fresh search.
-            self._reset_request()
-
-        # 3. Handle referral consent.
-        if self.waiting_for_referral_consent:
-            return self._handle_referral_consent(message)
-
-        # 4. Receive farmer's budget.
-        if self.answers.get("waiting_for_budget"):
-
-            amount = parse_number(message)
-
-            if amount is None:
-                return (
-                    "Mbabarira, sinashoboye kumva neza amafaranga mwateganyije. "
-                    "Mwakongera mukambwira make make mu mafaranga y'u Rwanda? "
-                    "Urugero, ibihumbi icumi cyangwa ibihumbi mirongo itanu."
-                )
-
-            self.answers["budget"] = message
-            self.answers["budget_amount"] = int(amount)
-            self.answers.pop("waiting_for_budget")
-
-            return self._find_providers()
-
-        # 5. Farmer chooses a provider.
-        if self.waiting_for_provider_choice:
-            return self._choose_provider(message)
-
-        # 6. Farmer confirms whether they want to contact provider.
-        if self.waiting_for_connection_consent:
-            return self._handle_connection_consent(message)
-
-        # 7. Check whether farmer received the service.
-        if self.waiting_for_service_completion:
-            return self._check_service_completion(message)
-
-        # 8. Collect provider review.
+        # 2. Active review flow (if the farmer is rating a provider)
         if self.review_step:
             return self._collect_review(message)
 
-        # 9. Identify requested service.
-        if self.service is None:
+        # 3. Referral consent (e.g., SAIP II / RAB irrigation referral)
+        if self.waiting_for_referral_consent:
+            topics = detect_topics(message)
+            # Only handle yes/no if it's actually a yes/no; otherwise let them ask a new question!
+            if matches(message, ["yego", "yes", "ndabyemeye", "ndemeye", "ego", "ndabishaka", "oya", "no", "simbishaka", "oya rwose", "sinemeye"]):
+                return self._handle_referral_consent(message)
+            if topics["question"] or understand_request(message).get("service"):
+                self.waiting_for_referral_consent = False
+            else:
+                return self._handle_referral_consent(message)
 
-            detected = understand_request(message)
-            self.service = detected["service"]
+        # 4. Connection consent (farmer confirming they want to call the chosen provider)
+        if self.waiting_for_connection_consent:
+            if matches(message, ["yego", "ye", "yes", "ndabyemeye", "ndemeye", "ego", "oya", "no", "simbishaka", "oya rwose"]):
+                return self._handle_connection_consent(message)
+            # If farmer asks a question about the selected provider instead of saying yes/no, answer it!
+            self.waiting_for_connection_consent = False
 
-            if self.service is None:
-                if self._looks_like_question(message):
-                    return (
-                        "Murakoze kubaza. Duhuze ibafasha kubona abatanga serivise z'ubuhinzi "
-                        "nk'imbuto n'ifumbire, kuhira imyaka, gutegura umurima, kurwanya udukoko, "
-                        "gusarura, gufata neza umusaruro, no kugera ku isoko. "
-                        "Mumbwire serivise mukeneye kugira ngo mbafashe."
-                    )
-                return (
-                    "Mbabarira, sinasobanukiwe neza serivise mukeneye. "
-                    "Ese mukeneye imbuto n'ifumbire, kuhira imyaka, gutegura umurima, "
-                    "cyangwa indi serivise y'ubuhinzi?"
+        # 5. Service completion / courtesy
+        if self.waiting_for_service_completion and matches(
+            message, ["yego", "yes", "narayibonye", "narahawe", "ego", "oya", "no", "sindayibona", "sindahabwa"]
+        ):
+            return self._check_service_completion(message)
+
+        if self._is_courtesy_message(message):
+            if self.waiting_for_followup or self.selected_provider or self.matched_providers:
+                return self._finalize_reply(
+                    "Nta kibazo rwose, murakoze namwe! Niba hari ikindi kibazo cyangwa indi serivise mukeneye, mumbwire."
                 )
 
-            self.answers.update({
-                key: value
-                for key, value in detected.items()
-                if value is not None and key != "service"
-            })
+        # 6. Extract entities and topics from latest farmer message
+        detected = understand_request(message)
+        topics = detect_topics(message)
 
-            self.questions = SERVICE_QUESTIONS[self.service]
+        if detected.get("sector"):
+            self.answers["sector"] = detected["sector"]
+        if detected.get("crop"):
+            self.answers["crop"] = detected["crop"]
 
-            return self._next_question()
-
-        # 10. Protect against accessing questions outside the list.
-        if self.current_question >= len(self.questions):
-            return self._finish_conversation()
-
-        # 11. Save answer to previous question.
-        previous_key = self.questions[self.current_question][0]
-        self.answers[previous_key] = message
-
-        self.current_question += 1
-
-        return self._next_question()
-
-    # --------------------------------------------------
-    # QUESTIONS AND REQUEST COMPLETION
-    # --------------------------------------------------
-
-    def _next_question(self):
-
-        while self.current_question < len(self.questions):
-
-            key, question = self.questions[self.current_question]
-
-            if self.answers.get(key):
-                self.current_question += 1
-                continue
-
-            return question
-
-        return self._finish_conversation()
-
-    def _finish_conversation(self):
-
-        if not self.answers.get("budget"):
-
-            self.answers["waiting_for_budget"] = True
-
-            return (
-                "Murakoze cyane kuduha ayo makuru. "
-                "Mbere y'uko dushaka abatanga serivise babegereye, "
-                "mwatubwira amafaranga mwateganyije mu mafaranga y'u Rwanda? "
-                "Urugero, ibihumbi icumi cyangwa ibihumbi mirongo itanu."
-            )
-
-        return self._find_providers()
-
-    def _get_quantity(self):
-
-        return parse_number(self.answers.get("quantity", ""))
-
-    # --------------------------------------------------
-    # REFERRAL SEARCH
-    # --------------------------------------------------
-
-    def _find_referral_contact(self, conn, sector, district):
-
-        referral = conn.execute(
-            """
-            SELECT *
-            FROM referral_contacts
-            WHERE service_category = ?
-              AND is_active = 1
-              AND (district = ? OR district IS NULL)
-              AND (sector = ? OR sector IS NULL)
-            ORDER BY
-                CASE WHEN sector = ? THEN 0 ELSE 1 END,
-                CASE WHEN district = ? THEN 0 ELSE 1 END
-            LIMIT 1
-            """,
-            (
-                self.service,
-                district,
-                sector,
-                sector,
-                district
-            )
-        ).fetchone()
-
-        return dict(referral) if referral else None
-
-    def _handle_referral_consent(self, message):
-
-        answer = message.lower().strip()
-
-        yes_answers = [
-            "yego",
-            "yes",
-            "ndabyemeye",
-            "ndemeye",
-            "ego",
-            "ndabishaka"
-        ]
-
-        no_answers = [
-            "oya",
-            "no",
-            "simbishaka",
-            "oya rwose",
-            "sinemeye"
-        ]
-
-        if matches(message, yes_answers):
-
-            self.waiting_for_referral_consent = False
-
-            contact = self.referral_contact
-
-            if not contact:
-
-                self.referral_contact = None
-
-                return (
-                    "Mbabarira, nta makuru ya contact "
-                    "dushobora kubaha ubu. "
-                    + self._prompt_followup()
-                )
-
-            if not contact.get("phone"):
-
-                self.referral_contact = None
-
-                return (
-                    "Mbabarira, nta nimero ya telefoni dufite "
-                    "kuri iyo contact. "
-                    + self._prompt_followup()
-                )
-
-            contact_name = contact["name"]
-            contact_phone = contact["phone"]
-
-            self.referral_contact = None
-
-            return (
-                "Murakoze. Dore amakuru y'abo mushobora "
-                "kubaza ubufasha:\n\n"
-                f"Izina: {contact_name}\n"
-                f"Nimero ya telefoni: {contact_phone}\n\n"
-                "Iyi nimero ni iyo kubaza ubufasha no kumenya "
-                "aho mwabona serivise mukeneye. "
-                "Ntabwo bivuze ko aba ari bo ubwabo batanga "
-                "cyangwa bashyiraho iyo serivise.\n\n"
-                "Mushobora kubahamagara mukabasobanurira "
-                "ibyo mukeneye.\n\n"
-                + self._prompt_followup()
-            )
-
-        if matches(message, no_answers):
-
-            self.waiting_for_referral_consent = False
-            self.referral_contact = None
-
-            return (
-                "Nta kibazo. Turubaha icyemezo cyanyu. "
-                + self._prompt_followup()
-            )
-
-        return "Musubize Yego cyangwa Oya."
-
-    # --------------------------------------------------
-    # PROVIDER SEARCH
-    # --------------------------------------------------
-
-    def _find_providers(self):
-
-        sector_input = self.answers.get("sector")
-
-        if not sector_input:
-            return (
-                "Tubwire umurenge muherereyemo kugira ngo "
-                "dushake abatanga serivise."
+        # Pure greeting with no service/question yet
+        if topics["greeting"] and not detected.get("service") and not any(
+            topics[k] for k in ("weather", "soil", "nkunganire", "fertilizer", "seed_prices", "services_overview", "price", "connect")
+        ) and not self.matched_providers:
+            return self._finalize_reply(
+                "Muraho neza! Nishimiye kubumva. Mumbwire ikibazo mufite cyangwa serivise y'ubuhinzi mukeneye uyu munsi."
             )
 
         conn = get_conn()
-
         try:
+            # Warm provider names cache on this single connection
+            get_all_provider_names(conn)
 
-            locations = conn.execute(
-                """
-                SELECT DISTINCT sector, district
-                FROM locations
-                """
-            ).fetchall()
+            # 7. Check if farmer is asking about or selecting a specific provider
+            mentioned_provider = None
+            if self.matched_providers:
+                mentioned_provider = find_provider_in_message(
+                    message,
+                    self.matched_providers,
+                    allow_number=self.waiting_for_provider_choice,
+                )
+            if mentioned_provider is None:
+                all_candidates = self._get_all_or_current_candidates(conn)
+                mentioned_provider = find_provider_in_message(
+                    message,
+                    all_candidates,
+                    allow_number=False,
+                )
 
-            normalized_input = re.sub(
-                r"[^a-z0-9]+",
-                " ",
-                str(sector_input).lower()
-            ).strip()
-
-            matched_location = None
-
-            # Match both sector and district.
-            for location in locations:
-
-                db_sector = re.sub(
-                    r"[^a-z0-9]+",
-                    " ",
-                    location["sector"].lower()
-                ).strip()
-
-                db_district = re.sub(
-                    r"[^a-z0-9]+",
-                    " ",
-                    location["district"].lower()
-                ).strip()
-
-                if (
-                    db_sector in normalized_input
-                    and db_district in normalized_input
+            if mentioned_provider is not None:
+                # If they explicitly ask to connect / choose / get phone number
+                if topics["connect"] or (
+                    self.waiting_for_provider_choice
+                    and parse_number(message) is not None
+                    and not topics["question"]
                 ):
-                    matched_location = location
-                    break
-
-            # If district was not included, match sector alone.
-            if matched_location is None:
-
-                for location in locations:
-
-                    db_sector = re.sub(
-                        r"[^a-z0-9]+",
-                        " ",
-                        location["sector"].lower()
-                    ).strip()
-
-                    if db_sector in normalized_input:
-                        matched_location = location
-                        break
-
-            # Fuzzy / ASR-tolerant fallback via understand_request.
-            if matched_location is None:
-                fuzzy_sector = understand_request(str(sector_input)).get("sector")
-                if fuzzy_sector:
-                    for location in locations:
-                        if location["sector"].lower() == fuzzy_sector.lower():
-                            matched_location = location
-                            break
-
-            if matched_location is None:
-                self.answers.pop("sector", None)
-                for idx, (q_key, _) in enumerate(self.questions):
-                    if q_key == "sector":
-                        self.current_question = idx
-                        break
-
-                return (
-                    f"Ntitwashoboye kumenya umurenge muri "
-                    f"'{sector_input}'. Mwongera mukatubwira "
-                    "izina ry'umurenge n'akarere murimo."
-                )
-
-            sector = matched_location["sector"]
-            district = matched_location["district"]
-
-            self.answers["sector"] = sector
-            self.answers["district"] = district
-
-            result = match_providers(
-                conn,
-                self.service,
-                sector,
-                limit=None,
-                crop=self.answers.get("crop")
-            )
-
-            # No provider found: search referral contacts.
-            if not result["found"]:
-
-                referral = self._find_referral_contact(
-                    conn,
-                    sector,
-                    district
-                )
-
-                if referral:
-
-                    self.referral_contact = referral
-
-                    if referral.get("phone"):
-
-                        self.waiting_for_referral_consent = True
-
-                        return (
-                            f"Mbabarira, ubu nta utanga serivise ya "
-                            f"{service_to_kinyarwanda(self.service)} twabonye muri {sector}, {district}.\n\n"
-                            "Ariko dufite nimero y'abo mushobora "
-                            "kubaza ubufasha kugira ngo bamenye "
-                            "aho mwabona iyi serivise.\n\n"
-                            "Iyi nimero si iy'umuntu twemeje ko "
-                            "ashyiraho cyangwa atanga iyi serivise.\n\n"
-                            "Ese murifuza ko tubaha nimero yabo? "
-                            "Musubize Yego cyangwa Oya."
-                        )
-
-                    self.referral_contact = None
-
-                    return (
-                        f"Mbabarira, nta utanga serivise ya "
-                        f"{service_to_kinyarwanda(self.service)} twabonye muri {sector}, {district}.\n\n"
-                        "Hari abo mushobora kubaza ubufasha muri sisitemu yacu, "
-                        "ariko nta nimero yabo dufite ubu.\n\n"
-                        + self._prompt_followup()
-                    )
-
-                return (
-                    f"Mbabarira, nta utanga serivise cyangwa ubufasha "
-                    f"twabonye kuri serivise ya {service_to_kinyarwanda(self.service)} "
-                    f"muri {sector}, {district}.\n\n"
-                    + self._prompt_followup()
-                )
-
-            self.matched_providers = result["providers"]
-
-            budget = self.answers.get("budget_amount")
-            quantity = self._get_quantity()
-
-            response = [
-                f"Twabonye abatanga serivise {result['count']} batanga serivise ya "
-                f"{service_to_kinyarwanda(self.service)} muri {sector}, {district}."
-            ]
-
-            affordable = []
-            over_budget = []
-            unknown_price = []
-
-            response.append("\nDore amakuru yabo:")
-
-            for index, provider in enumerate(
-                self.matched_providers,
-                start=1
-            ):
-
-                name = provider["name"]
-                price = provider["price"]
-                unit = provider.get("price_unit") or ""
-
-                response.append(f"\n{index}. {name}")
-
-                price_applies = (
-                    not self.answers.get("crop")
-                    or provider.get("crop_match") is True
-                )
-
-                if price is not None and price_applies:
-
-                    response.append(
-                        f"Igiciro kizwi: {price:,.0f} {unit}"
-                    )
-
-                    if (
-                        quantity is not None
-                        and "kg" in unit.lower()
-                    ):
-
-                        total = price * quantity
-
-                        response.append(
-                            f"Igiciro cyose kuri {quantity:g} kg: "
-                            f"{total:,.0f} RWF"
-                        )
-
-                        if budget is not None and total <= budget:
-
-                            affordable.append((name, total))
-
-                            response.append(
-                                "Iki giciro kiri muri budget mwatubwiye."
-                            )
-
-                        elif budget is not None:
-
-                            over_budget.append((name, total))
-
-                            response.append(
-                                f"Iki giciro kirenze budget ho "
-                                f"{total - budget:,.0f} RWF."
-                            )
-
-                    else:
-
-                        response.append(
-                            "Ntiturashobora kubara igiciro cyose "
-                            "kuko ingano cyangwa igipimo cy'igiciro "
-                            "bitazwi neza."
-                        )
-
-                else:
-
-                    unknown_price.append(name)
-
-                    response.append(
-                        "Igiciro ntikiramenyekana kuri iki gihingwa. "
-                        "Muzakibaze utanga serivise."
-                    )
-
-                # Phone number.
-                if provider.get("phone"):
-
-                    response.append(
-                        f"Nimero ya telefoni: {provider['phone']}"
-                    )
-
-                else:
-
-                    response.append(
-                        "Nta nimero ya telefoni dufite."
-                    )
-
-                # Verification status.
-                if provider.get("verified"):
-
-                    response.append(
-                        "Amakuru y'uyu utanga serivise yaragenzuwe."
-                    )
-
-                else:
-
-                    response.append(
-                        "Amakuru y'uyu utanga serivise ntaragenzurwa."
-                    )
-
-                # Other information stored in the database.
-                if provider.get("qualifications"):
-
-                    response.append(
-                        f"Ubumenyi n'ibyangombwa: "
-                        f"{provider['qualifications']}"
-                    )
-
-                if provider.get("equipment"):
-
-                    response.append(
-                        f"Ibikoresho afite: {provider['equipment']}"
-                    )
-
-                if provider.get("capacity"):
-
-                    response.append(
-                        f"Ubushobozi afite: {provider['capacity']}"
-                    )
-
-                if provider.get("price_notes"):
-
-                    response.append(
-                        f"Andi makuru ku giciro: "
-                        f"{provider['price_notes']}"
-                    )
-
-                # Verified farmer reviews.
-                review = conn.execute(
-                    """
-                    SELECT
-                        COUNT(*) AS total_reviews,
-                        AVG(
-                            (
-                                quality_rating +
-                                reliability_rating +
-                                communication_rating
-                            ) / 3.0
-                        ) AS average_rating
-                    FROM provider_reviews
-                    WHERE provider_id = ?
-                    AND is_verified = 1
-                    """,
-                    (provider["id"],)
-                ).fetchone()
-
-                if review["total_reviews"] > 0:
-
-                    response.append(
-                        f"Ibitekerezo by'abahinzi byagenzuwe: "
-                        f"{review['total_reviews']}"
-                    )
-
-                    response.append(
-                        f"Impuzandengo y'amanota: "
-                        f"{review['average_rating']:.1f}/5"
-                    )
-
-                else:
-
-                    response.append(
-                        "Nta bitekerezo by'abahinzi byagenzuwe biraboneka."
-                    )
-
-            # Recommendation based on known prices.
-            response.append("\nInama ya Duhuze:")
-
-            if affordable:
-
-                best_name, best_total = min(
-                    affordable,
-                    key=lambda item: item[1]
-                )
-
-                response.append(
-                    f"{best_name} ni we twagira inama yo kubanza "
-                    f"kugenzura kuko igiciro kizwi kingana na "
-                    f"{best_total:,.0f} RWF kiri muri budget yanyu."
-                )
-
-            elif over_budget:
-
-                response.append(
-                    "Ibiciro bizwi birenze budget mwatubwiye. "
-                    "Mushobora kubanza kubaza niba hari igiciro "
-                    "cyagabanyijwe."
-                )
-
-            else:
-
-                response.append(
-                    "Nta giciro gihagije kizwi cyo kugereranya "
-                    "na budget yanyu. Muzabanze mwemeze ibiciro "
-                    "kuri abatanga serivise."
-                )
-
-            if unknown_price:
-
-                response.append(
-                    "Abafite ibiciro bitazwi: "
-                    + ", ".join(unknown_price)
-                )
-
-            response.append(
-                "\nHitamo utanga serivise ukoresheje nimero ye iri ku rutonde, "
-                "urugero rimwe, cyangwa umbaze ikibazo kuri umwe muri bo."
-            )
-
-            self.waiting_for_provider_choice = True
-
-            return "\n".join(response)
-
+                    return self._connect_to_provider(conn, mentioned_provider)
+                # Otherwise they are asking for info about this provider!
+                return self._answer_specific_provider(conn, mentioned_provider, message)
+
+            # 8. Weather query
+            if topics["weather"]:
+                return self._answer_weather(conn, self.answers.get("sector") or "Kabarore")
+
+            # 9. Soil query
+            if topics["soil"]:
+                return self._answer_soil(conn, self.answers.get("sector") or "Kabarore")
+
+            # 10. Fertilizer subsidy prices query (DAP, UREA, NPK)
+            if topics["fertilizer"] and (topics["price"] or topics["question"] or not detected.get("service")):
+                return self._answer_fertilizer_prices(conn, message)
+
+            # 11. Smart Nkunganire registration / program query
+            if topics["nkunganire"] and not detected.get("crop") and "imbuto" not in message.lower():
+                return self._answer_nkunganire(conn)
+
+            # 12. Seed prices / varieties query
+            if topics["seed_prices"]:
+                return self._answer_seed_prices(conn, self.answers.get("crop"))
+
+            # 13. General overview of what Duhuze offers
+            if topics["services_overview"] and not detected.get("service"):
+                return self._answer_services_overview(conn)
+
+            # 14. Service detected or follow-up question in an active service context
+            if detected.get("service"):
+                self.service = detected["service"]
+                return self._answer_service_inquiry(conn, message, detected, topics)
+
+            # If farmer is asking a follow-up question in current service/provider context
+            if self.selected_provider is not None and (topics["question"] or topics["price"]):
+                return self._answer_specific_provider(conn, self.selected_provider, message)
+
+            if self.matched_providers and (topics["question"] or topics["price"]):
+                return self._answer_provider_question(message)
+
+            if self.service is not None:
+                return self._answer_service_inquiry(conn, message, detected, topics)
+
+            # 15. Friendly human guidance if unclear
+            return self._answer_services_overview(conn, polite_clarify=True)
         finally:
             conn.close()
 
     # --------------------------------------------------
-    # CHOOSE PROVIDER
+    # KNOWLEDGE-DRIVEN HUMAN ANSWERS
     # --------------------------------------------------
 
-    def _choose_provider(self, message):
+    def _get_all_or_current_candidates(self, conn) -> list[dict]:
+        return get_providers_for_service(conn, service=None, sector=None, crop=None)
 
-        if self._looks_like_question(message):
-            return self._answer_provider_question(message)
+    def _answer_services_overview(self, conn, polite_clarify: bool = False) -> str:
+        intro = (
+            "Mwihangane sinumvise neza icyo mushaka, ariko ndi hano ngo mbafashe. "
+            if polite_clarify
+            else "Rwose ndishimiye kubafasha! "
+        )
+        reply = (
+            f"{intro}Kuri Duhuze dufasha abahinzi kubona amakuru yizewe no guhuzwa n'abatanga serivise muri Kabarore na Gatsibo, "
+            "harimo: imbuto zindobanure n'ifumbire ya Nkunganire, imashini zihinga zo gutegura umurima, "
+            "ubufasha mu kuhira imyaka, kugurisha umusaruro w'ibigori, ndetse n'amakuru y'ikirere n'ubutaka.\n\n"
+            "Mumbaze ikibazo mwifuza cyangwa mumbwire serivise mukeneye."
+        )
+        spoken = (
+            f"{intro}Kuri Duhuze tubafasha kubona amakuru no guhuzwa n'abatanga serivise mu buhinzi, "
+            "nk'imbuto zindobanure n'ifumbire ya Nkunganire, imashini zihinga, kuhira imyaka, no kugurisha umusaruro. "
+            "Mumbaze ikibazo mwifuza cyangwa mumbwire serivise mukeneye."
+        )
+        return self._finalize_reply(reply, spoken)
 
-        choice = parse_number(message)
+    def _answer_nkunganire(self, conn) -> str:
+        self.service = "Seeds and Fertilizers"
+        programs = get_program_services(conn)
+        providers = get_providers_for_service(conn, "Seeds and Fertilizers", self.answers.get("sector"))
+        self.matched_providers = providers
+        self.waiting_for_provider_choice = bool(providers)
 
-        if choice is None and "mbere" in clean(message).split():
-            choice = 1
+        lines = [
+            "Gahunda ya Smart Nkunganire ifasha abahinzi kubona ifumbire n'imbuto zindobanure ku giciro cyunganiriwe na Leta:"
+        ]
+        _prog_rw = {
+            "Registration in Smart Nkunganire": "Kwiyandikisha muri Smart Nkunganire: Kanda *774# cyangwa wegere Agoronome w'umurenge agufashe",
+            "Purchasing Subsidized Fertilizer": "Kugura ifumbire yunganiriwe (DAP, UREA, NPK): Ugurira ku bacuruzi b'inyongeramusaruro bemewe mu murenge wa Kabarore",
+            "Purchasing Subsidized Certified Seeds": "Kugura imbuto zindobanure zunganiriwe: Wiyandikisha muri Smart Nkunganire (*774#) ukabona uburenganzira bwo kugura ku bigo byemewe na RAB nka HARAKA, Eastern Seed Solution na EMFAGM",
+        }
+        for p in programs:
+            lines.append(f"- {_prog_rw.get(p['name'], p['name'] + ': ' + (p.get('how_to_access') or ''))}.")
+        lines.append(
+            "Icyitonderwa: Muri Kabarore, Agoronome w'umurenge ni we wemeza ubusabe bwawe muri Smart Nkunganire."
+        )
+        lines.append("Mushobora no kumbaza ibiciro by'ifumbire cyangwa iby'imbuto, cyangwa mukambwira uwo mushaka ko tubahuza.")
 
-        if choice is None:
+        spoken = (
+            "Kuri gahunda ya Nkunganire, umuhinzi yiyandikisha akoresheje kode ya telefoni ya *774# "
+            "cyangwa agafashwa na Agoronome w'umurenge wa Kabarore. "
+            "Nyuma yo kwemererwa, ugura ifumbire ya Dape, Iriya na Eni Pe Ka cyangwa imbuto zemewe ku giciro cyunganiriwe na Leta. "
+            "Mumbaze niba mushaka kumenya ibiciro cyangwa abacuruzi bemewe."
+        )
+        return self._finalize_reply("\n".join(lines), spoken)
 
-            return (
-                "Hitamo utanga serivise ukoresheje nimero ye iri "
-                "ku rutonde, urugero rimwe, cyangwa ubaze ikibazo."
+    def _answer_fertilizer_prices(self, conn, message: str) -> str:
+        self.service = "Seeds and Fertilizers"
+        rows = get_subsidy_prices(conn)
+        fert_rows = [r for r in rows if r["season"] == "2027A"]
+        low = message.lower()
+        specific = [
+            r for r in fert_rows
+            if (
+                ("dap" in low or "dape" in low) and "dap" in r["input_name"].lower()
+            )
+            or (("urea" in low or "irya" in low) and "urea" in r["input_name"].lower())
+            or ("npk" in low and "npk" in r["input_name"].lower())
+        ]
+        target_rows = specific or fert_rows
+
+        lines = ["Ibiciro by'ifumbire muri gahunda ya Smart Nkunganire (igihembwe cya 2027A) i Kabarore na Gatsibo:"]
+        spoken_parts = ["Ibiciro by'ifumbire mu gihembwe cya 2027A muri gahunda ya Nkunganire ni ibi:"]
+        for r in target_rows:
+            bag = f" ({int(r['farmer_price_per_50kg']):,} RWF ku mufuka wa 50 kg)" if r.get("farmer_price_per_50kg") else ""
+            lines.append(
+                f"- {r['input_name']}: Igiciro cyose ni {int(r['total_price_per_kg']):,} RWF/kg, "
+                f"inkunga ya Leta ni {int(r['subsidy_per_kg']):,} RWF/kg, umuhinzi yishyura "
+                f"{int(r['farmer_price_per_kg']):,} RWF/kg{bag}."
+            )
+            bag_sp = (
+                f", cyangwa amafaranga {int(r['farmer_price_per_50kg'])} ku mufuka wa kilo mirongo itanu"
+                if r.get("farmer_price_per_50kg")
+                else ""
+            )
+            spoken_parts.append(
+                f"{r['input_name']}: umuhinzi yishyura amafaranga {int(r['farmer_price_per_kg'])} ku kilo{bag_sp}, "
+                f"nyuma ya nkunganire ya Leta y'amafaranga {int(r['subsidy_per_kg'])}."
+            )
+        lines.append("Kugira ngo ubone iyi nkunga, iyandikishe ukanda *774# cyangwa wegere Agoronome w'umurenge, hanyuma ugurire ku bacuruzi bemewe.")
+        spoken_parts.append("Kugira ngo ubone iki giciro, iyandikishe muri Nkunganire ukanda *774#. Hari ikindi mwifuza kumbaza?")
+        return self._finalize_reply("\n".join(lines), " ".join(spoken_parts))
+
+    def _answer_seed_prices(self, conn, crop: str | None = None) -> str:
+        self.service = "Seeds and Fertilizers"
+        rows = [r for r in get_subsidy_prices(conn) if r["season"] == "2026A-2026B"]
+        if crop:
+            filtered = [r for r in rows if crop.lower() in r["input_name"].lower()]
+            if filtered:
+                rows = filtered
+
+        providers = get_providers_for_service(conn, "Seeds and Fertilizers", self.answers.get("sector"), crop=crop)
+        self.matched_providers = providers
+        self.waiting_for_provider_choice = bool(providers)
+
+        lines = ["Ibiciro by'imbuto zindobanure muri gahunda ya Nkunganire (2026A-2026B):"]
+        for r in rows:
+            lines.append(
+                f"- {r['input_name']}: Igiciro cyose {int(r['total_price_per_kg']):,} RWF/kg, "
+                f"nkunganire {int(r['subsidy_per_kg']):,} RWF/kg, umuhinzi yishyura {int(r['farmer_price_per_kg']):,} RWF/kg."
+            )
+        lines.append(
+            "Nanone, One Acre Fund / Tubura itanga imbuto z'ibigori za HW 301 na HW 300 ku mafaranga 1,900 RWF/kg "
+            "(cyangwa 1,050 RWF/kg ku bahinzi bafite ubushobozi buke), ikishyurwa nyuma yo gusarura."
+        )
+        lines.append("Mumbwire niba mushaka kumenya abacuruzi bazitanga cyangwa guhuzwa na bo.")
+
+        spoken = (
+            "Muri gahunda ya Nkunganire, imbuto z'ibigori nka R H M H na W H zunganirwa amafaranga 1800 ku kilo, "
+            "aho umuhinzi yishyura hagati y'amafaranga 785 na 1600 ku kilo bitewe n'ubwoko. "
+            "Imbuto za soya zo umuhinzi yishyura amafaranga 580 cyangwa 645 ku kilo. "
+            "Kandi Ikigo cya Tubura gitanga imbuto z'ibigori bishyura nyuma yo gusarura ku mafaranga 1900 cyangwa 1050 ku kilo. "
+            "Mumbwire niba mwifuza amakuru y'abazitanga cyangwa guhuzwa na bo."
+        )
+        return self._finalize_reply("\n".join(lines), spoken)
+
+    def _answer_weather(self, conn, sector: str) -> str:
+        from app.services.weather import get_weather
+
+        try:
+            w = get_weather(conn, sector)
+            cur = w["current"]
+            reply = (
+                f"Amakuru y'ikirere mu murenge wa {sector} ubu: "
+                f"ubushyuhe ni {cur['temperature_c']}°C, ubuhehere ni {cur['humidity_pct']}%, "
+                f"imvura ubu ni {cur['rain_mm']} mm. "
+                f"Mu minsi 7 ishize haguye imvura ya {w['rain_last_7_days_mm']} mm, "
+                f"kandi mu minsi 7 iri imbere hateganyijwe imvura ya {w['rain_next_7_days_mm']} mm. "
+                "Ese hari ikindi mwifuza kumbaza cyangwa serivise mukeneye?"
+            )
+            return self._finalize_reply(reply)
+        except Exception:
+            return self._finalize_reply(
+                f"Mbabarira, amakuru y'ikirere cy'ako kanya mu murenge wa {sector} ntabwo ashoboye kuboneka ubu "
+                "kuko bisaba interineti na GPS y'umurenge. Ariko nshobora kubafasha mu bindi bibazo by'ubuhinzi!"
             )
 
-        index = int(choice) - 1
+    def _answer_soil(self, conn, sector: str) -> str:
+        from app.services.soil import get_soil
 
-        if index < 0 or index >= len(self.matched_providers):
-
-            return (
-                "Iyo nimero ntiri ku rutonde. "
-                "Ongera uhitemo nimero y'utanga serivise."
+        try:
+            s = get_soil(conn, sector)
+            ph = s["values"].get("phh2o", {}).get("0-5cm")
+            soc = s["values"].get("soc", {}).get("0-5cm")
+            reply = (
+                f"Ubutaka bwo mu murenge wa {sector} (0-5cm) bufite pH ya {ph} "
+                f"n'ibinyabutabire by'ubutaka (organic carbon) bingana na {soc}. "
+                "Ibi bigaragaza ko gukoresha ifumbire y'imborera hamwe na Nkunganire bifasha kongera umusaruro. "
+                "Ese hari ikindi mwifuza kumbaza?"
+            )
+            return self._finalize_reply(reply)
+        except Exception:
+            return self._finalize_reply(
+                f"Mbabarira, amakuru y'ubutaka bwa {sector} ntabwo ashoboye kuboneka ubu. "
+                "Niba mukeneye inama ku ifumbire ya DAP, UREA cyangwa NPK n'abacuruzi bayitanga, mumbaze rwose!"
             )
 
-        self.selected_provider = self.matched_providers[index]
+    def _answer_service_inquiry(self, conn, message: str, detected: dict, topics: dict) -> str:
+        service = self.service
+        sector = self.answers.get("sector") or detected.get("sector")
+        crop = self.answers.get("crop") or detected.get("crop")
+
+        # Lookup providers (prefer sector match if known, else all active providers for that service)
+        providers = get_providers_for_service(conn, service=service, sector=sector, crop=crop)
+        self.matched_providers = providers
+        self.selected_provider = None
+
+        if providers:
+            self.waiting_for_provider_choice = True
+            return self._present_service_and_providers(conn, service, sector, crop, providers, topics)
+
+        # No direct provider: check referral contacts!
+        referrals = get_referral_contacts(conn, service=service, sector=sector, district="Gatsibo")
+        if referrals:
+            ref = referrals[0]
+            self.referral_contact = ref
+            self.waiting_for_referral_consent = bool(ref.get("phone"))
+            return self._present_referral_info(service, sector, ref)
+
+        # No provider and no referral in DB yet for this service: answer honestly and helpfully
+        self.waiting_for_provider_choice = False
+        svc_rw = service_to_kinyarwanda(service)
+        where = f" mu murenge wa {sector}" if sector else " muri Kabarore na Gatsibo"
+        extra_tip = ""
+        if service in ("Harvesting Services", "Post-Harvest Services"):
+            extra_tip = (
+                " Icyakora niba mufite umusaruro w'ibigori mushaka kugurisha, "
+                "Ikigo cya Tubura kirawugura."
+            )
+        reply = (
+            f"Murakoze kubaza ibijyanye na {svc_rw}. "
+            f"Kugeza ubu{where}, nta utanga iyo serivise wihariye urandikwa muri sisitemu yacu ya Duhuze.{extra_tip} "
+            "Mushobora kwegera Agoronome w'umurenge cyangwa mukambaza indi serivise dufite "
+            "nk'imbuto n'ifumbire, imashini zihinga, kuhira, cyangwa kugurisha ibigori."
+        )
+        return self._finalize_reply(reply)
+
+    def _present_service_and_providers(
+        self,
+        conn,
+        service: str,
+        sector: str | None,
+        crop: str | None,
+        providers: list[dict],
+        topics: dict,
+    ) -> str:
+        svc_rw = service_to_kinyarwanda(service)
+        crop_part = f" ku gihingwa cy'{_crop_rw(crop)}" if crop else ""
+        where_part = f" mu murenge wa {sector}" if sector else " muri Kabarore, Akarere ka Gatsibo"
+
+        lines = [
+            f"Ni byiza cyane! Ku bijyanye na {svc_rw}{crop_part}{where_part}, "
+            f"dore amakuru yose dufite muri Duhuze ku batanga iyi serivise ({len(providers)}):"
+        ]
+        for idx, p in enumerate(providers, start=1):
+            lines.append(f"\n{idx}. {describe_provider_details_rw(p, include_phone=False)}")
+
+        # Include relevant Nkunganire fertilizer/seed guidance if Seeds & Fertilizers
+        if service == "Seeds and Fertilizers" and (topics["price"] or topics["nkunganire"] or topics["fertilizer"]):
+            lines.append(
+                "\nAmakuru y'inyongera ya Smart Nkunganire (*774#): "
+                "Ifumbire ya DAP igura 1,060 RWF/kg, UREA 1,090 RWF/kg, NPK 1,054 RWF/kg."
+            )
+
+        lines.append(
+            "\nMumbaze ikibazo cyose mufite ku biciro, ibisabwa, cyangwa umwe muri bo; "
+            "cyangwa mumbwire izina cyangwa nimero y'uwo mwifuza ko tubahuza."
+        )
+
+        # Concise, warm spoken summary with Kinyarwanda company names & key facts
+        spoken_items: list[str] = []
+        for p in providers[:4]:
+            rw_name = company_name_to_kinyarwanda(p["name"])
+            if service == "Land Preparation":
+                spoken_items.append(
+                    f"{rw_name}, uyoborwa na {p.get('contact_person') or 'ushinzwe imashini'}, "
+                    "aho guhinga no gusanza ubutaka busanzwe ari amafaranga 50000 kuri hegitari, "
+                    "guhinga gusa ni 40000, gusanza ni 25000, gutera ni 20000, "
+                    "kandi umuhinzi yitangira mazutu."
+                )
+            elif service == "Transportation and Market Services":
+                spoken_items.append(
+                    f"{rw_name} bagura umusaruro w'ibigori ku giciro cyo ku isoko gitewe n'ubwiza bw'ibigori."
+                )
+            elif "tubura" in p["name"].lower():
+                spoken_items.append(
+                    f"{rw_name} itanga imbuto z'ibigori ku mafaranga 1900 ku kilo cyangwa 1050 ku bafite ubushobozi buke, "
+                    "bisaba icyangombwa cy'ubutaka kandi bakishyura nyuma yo gusarura."
+                )
+            else:
+                notes_low = (p.get("price_notes") or "").lower()
+                crops_found = []
+                for en, rw in [("maize", "ibigori"), ("bean", "ibishyimbo"), ("soybean", "soya"), ("potato", "ibirayi"), ("cassava", "imyumbati"), ("rice", "umuceri")]:
+                    if en in notes_low:
+                        crops_found.append(rw)
+                if crops_found:
+                    spoken_items.append(f"{rw_name} itanga imbuto za {', '.join(crops_found)} zemewe na Rabe.")
+                else:
+                    spoken_items.append(f"{rw_name} itanga imbuto zindobanure zemewe na Rabe.")
+
+        spoken = (
+            f"Ku bijyanye na {svc_rw}{crop_part}{where_part}, dufite abatanga serivise {len(providers)}: "
+            + " ".join(spoken_items)
+            + " Mumbaze ikibazo mufite kuri bo, cyangwa mumbwire uwo mwifuza ko tubahuza."
+        )
+        return self._finalize_reply("\n".join(lines), spoken)
+
+    def _present_referral_info(self, service: str, sector: str | None, ref: dict) -> str:
+        svc_rw = service_to_kinyarwanda(service)
+        rw_name = company_name_to_kinyarwanda(ref["name"])
+        where = f" muri {sector}" if sector else " muri Gatsibo"
+        role = ref.get("role_description") or ""
+
+        if service == "Irrigation Services":
+            reply = (
+                f"Ku bijyanye no {svc_rw}{where}: ubu muri sisitemu yacu nta mutekinisiye wihariye ushyiraho ibikoresho byo kuhira turabona, "
+                f"ariko dufite contact y'ubufasha ya {ref['name']} ({rw_name}).\n"
+                "- Icyo bafasha: Gahunda ya SAIP II itanga inkunga ya 50% ku bikoresho byo kuhira ku buso bwa hegitari 0.5 kugeza kuri 10 "
+                "(umuhinzi yitangira 50%).\n"
+                "- Icyitonderwa: Aba si bo ubwabo bashyiraho ibikoresho, ahubwo bakuyobora ku wemewe ukorera muri Kabarore.\n"
+                "Mumbaze niba hari ikindi kibazo mufite, cyangwa musubize Yego niba mwifuza nimero yabo."
+            )
+            spoken = (
+                f"Ku bijyanye no {svc_rw}, nta mutekinisiye wihariye w'amazi dufite muri sisitemu, "
+                f"ariko hari {rw_name}. Bafasha abahinzi kubona inkunga ya mirongo itanu ku ijana yo kuhira kuri hegitari igice kugeza ku icumi, "
+                "kandi bakakuyobora ku babikora bemewe. Ese murifuza ko mbaha nimero yabo, cyangwa mufite ikindi kibazo?"
+            )
+            return self._finalize_reply(reply, spoken)
+
+        reply = (
+            f"Ku bijyanye na {svc_rw}{where}, dufite contact y'ubufasha ya {ref['name']}: {role} "
+            + ("Ese murifuza nimero yabo? Musubize Yego cyangwa Oya." if ref.get("phone") else "")
+        )
+        return self._finalize_reply(reply)
+
+    def _answer_specific_provider(self, conn, provider: dict, message: str) -> str:
+        self.selected_provider = provider
+        if provider not in self.matched_providers:
+            self.matched_providers = [provider]
+        self.waiting_for_provider_choice = True
+
+        details = describe_provider_details_rw(provider, include_phone=False)
+        rw_name = company_name_to_kinyarwanda(provider["name"])
+
+        reply = (
+            f"Dore amakuru arambuye kuri {details}\n\n"
+            "Ese mufite ikindi kibazo kuri uyu utanga serivise, cyangwa murifuza ko mbaha nimero ye mukavugana?"
+        )
+
+        # Build natural spoken summary with full relevant details before connecting
+        spoken_parts = [f"Amakuru kuri {rw_name}:"]
+        if provider.get("contact_person"):
+            spoken_parts.append(f"Ushinzwe gufasha abahinzi ni {provider['contact_person']}.")
+        if provider.get("price") is not None:
+            unit = provider.get("price_unit") or "RWF"
+            spoken_parts.append(f"Igiciro cy'ibanze ni {int(provider['price'])} {unit}.")
+        if provider.get("price_notes"):
+            spoken_parts.append(self._summarize_notes_for_speech(provider["price_notes"]))
+        if provider.get("verified"):
+            spoken_parts.append("Amakuru yabo yaragenzuwe.")
+        rev_count = provider.get("verified_review_count") or 0
+        if rev_count > 0 and provider.get("verified_average_rating") is not None:
+            spoken_parts.append(f"Bafite amanota {provider['verified_average_rating']:.1f} kuri atanu.")
+        spoken_parts.append("Ese hari ikindi mumbaza kuri bo, cyangwa mbahuze na bo?")
+
+        return self._finalize_reply(reply, " ".join(spoken_parts))
+
+    def _summarize_notes_for_speech(self, notes: str) -> str:
+        from app.ai.knowledge import _translate_notes_summary_rw
+
+        translated = _translate_notes_summary_rw(notes)
+        # Keep spoken summary natural and concise
+        return translated
+
+    def _connect_to_provider(self, conn, provider: dict) -> str:
+        self.selected_provider = provider
         self.waiting_for_provider_choice = False
 
-        provider = self.selected_provider
-
-        if provider.get("phone"):
-
-            self.waiting_for_connection_consent = True
-
-            return (
-                f"Murakoze. Muhisemo {provider['name']}. "
-                f"Nimero ye ni {provider['phone']}. "
-                "Ese muremera ko muyihamagara kugira ngo "
-                "muvugane kuri iyo serivise? "
-                "Musubize Yego cyangwa Oya."
+        if not provider.get("phone"):
+            self.waiting_for_connection_consent = False
+            return self._finalize_reply(
+                f"Muhisemo {provider['name']}, ariko nta nimero ye ya telefoni iboneka muri sisitemu ubu.\n\n"
+                + self._offer_other_providers()
             )
 
-        return (
-            f"Muhisemo {provider['name']}, ariko nta nimero "
-            "ye ya telefoni dufite ubu.\n\n"
-            + self._offer_other_providers()
+        # Give full key details BEFORE final connection confirmation so farmer is well informed!
+        details = describe_provider_details_rw(provider, include_phone=True)
+        rw_name = company_name_to_kinyarwanda(provider["name"])
+        self.waiting_for_connection_consent = True
+
+        reply = (
+            f"Murakoze guhitamo {provider['name']}. Mbere yo kuvugana na bo, dore incamake y'ibyo mukwiye kumenya:\n"
+            f"{details}\n\n"
+            "Ese muremeza ko muhamagara iyi nimero cyangwa hari ikindi kibazo mukibaza?"
         )
+        spoken = (
+            f"Muhisemo {rw_name}. Mbere yo kubahamagara, amakuru yabo ni aya: "
+            + self._summarize_notes_for_speech(provider.get("price_notes") or "")
+            + f" Nimero ya telefoni yabo ni {provider['phone']}. "
+            "Muremeza ko mubahamagara cyangwa mufite ikindi kibazo?"
+        )
+        return self._finalize_reply(reply, spoken)
 
     # --------------------------------------------------
-    # OFFER ANOTHER PROVIDER
+    # COMPATIBILITY / STATE HANDLERS
     # --------------------------------------------------
 
-    def _offer_other_providers(self):
+    def _find_providers(self) -> str:
+        """Direct provider lookup helper (also supports legacy scripts like test_referral.py)."""
+        sector_input = self.answers.get("sector")
+        if not sector_input:
+            return self._finalize_reply("Mumbwire umurenge muherereyemo kugira ngo ndebe abatanga serivise babegereye.")
 
-        selected_id = (
-            self.selected_provider.get("id")
-            if self.selected_provider else None
-        )
+        conn = get_conn()
+        try:
+            locations = conn.execute("SELECT DISTINCT sector, district FROM locations").fetchall()
+            normalized_input = re.sub(r"[^a-z0-9]+", " ", str(sector_input).lower()).strip()
+            matched_location = None
+            for loc in locations:
+                if loc["sector"].lower() in normalized_input:
+                    matched_location = loc
+                    break
+            if matched_location is None:
+                fuzzy = understand_request(str(sector_input)).get("sector")
+                if fuzzy:
+                    for loc in locations:
+                        if loc["sector"].lower() == fuzzy.lower():
+                            matched_location = loc
+                            break
 
-        remaining = [
-            provider
-            for provider in self.matched_providers
-            if provider.get("id") != selected_id
-        ]
+            if matched_location:
+                self.answers["sector"] = matched_location["sector"]
+                self.answers["district"] = matched_location["district"]
 
+            return self._answer_service_inquiry(
+                conn,
+                "",
+                {"service": self.service, "sector": self.answers.get("sector"), "crop": self.answers.get("crop")},
+                detect_topics(""),
+            )
+        finally:
+            conn.close()
+
+    def _answer_provider_question(self, message: str) -> str:
+        if not self.matched_providers:
+            return self._finalize_reply(
+                "Nta mutanga serivise turahitamo ubu. Mumbwire serivise mukeneye kugira ngo mbafashe."
+            )
+        conn = get_conn()
+        try:
+            target = find_provider_in_message(message, self.matched_providers) or self.selected_provider or self.matched_providers[0]
+            return self._answer_specific_provider(conn, target, message)
+        finally:
+            conn.close()
+
+    def _handle_referral_consent(self, message: str) -> str:
+        yes_answers = ["yego", "yes", "ndabyemeye", "ndemeye", "ego", "ndabishaka"]
+        no_answers = ["oya", "no", "simbishaka", "oya rwose", "sinemeye"]
+
+        if matches(message, yes_answers):
+            self.waiting_for_referral_consent = False
+            contact = self.referral_contact
+            self.referral_contact = None
+            if not contact or not contact.get("phone"):
+                return self._finalize_reply(
+                    "Mbabarira, nta nimero ya telefoni yabo iboneka ubu. Ese hari ikindi twabafasha?"
+                )
+            rw_name = company_name_to_kinyarwanda(contact["name"])
+            reply = (
+                f"Dore amakuru y'abo mwabaza ubufasha:\n"
+                f"- Izina: {contact['name']}\n"
+                f"- Nimero ya telefoni: {contact['phone']}\n"
+                "- Icyitonderwa: Iyi nimero ni iyo kubaza ubufasha no kumenya uwemewe ukora iyo serivise; "
+                "ntabwo ari bo ubwabo bayishyiraho.\n\n"
+                "Hari ikindi kibazo cyangwa indi serivise mukeneye?"
+            )
+            spoken = (
+                f"Murakoze. Nimero ya {rw_name} ni {contact['phone']}. "
+                "Iyi nimero ni iyo kubaza ubufasha kugira ngo bakuyobore ku babikora bemewe. "
+                "Hari ikindi kibazo mwifuza kumbaza?"
+            )
+            self.waiting_for_followup = True
+            return self._finalize_reply(reply, spoken)
+
+        if matches(message, no_answers):
+            self.waiting_for_referral_consent = False
+            self.referral_contact = None
+            self.waiting_for_followup = True
+            return self._finalize_reply(
+                "Nta kibazo rwose. Hari ikindi kibazo cyangwa indi serivise twabafasha?"
+            )
+
+        return self._finalize_reply("Mumbwire niba mwifuza nimero yabo (Yego cyangwa Oya), cyangwa mumbaze ikindi kibazo.")
+
+    def _offer_other_providers(self) -> str:
+        selected_id = self.selected_provider.get("id") if self.selected_provider else None
+        remaining = [p for p in self.matched_providers if p.get("id") != selected_id]
         self.matched_providers = remaining
         self.selected_provider = None
 
         if not remaining:
-
             self.waiting_for_provider_choice = False
-
-            return self._prompt_followup()
+            self.waiting_for_followup = True
+            return "Hari ikindi kibazo cyangwa indi serivise y'ubuhinzi mwifuza?"
 
         self.waiting_for_provider_choice = True
+        lines = ["Dore abandi batanga serivise mushobora kubazaho cyangwa guhitamo:"]
+        for idx, p in enumerate(remaining, start=1):
+            lines.append(f"{idx}. {p['name']} ({company_name_to_kinyarwanda(p['name'])})")
+        lines.append("Mumbwire uwo mwifuza kumenyaho byinshi cyangwa guhuzwa na we.")
+        return "\n".join(lines)
 
-        response = [
-            "Dore abandi batanga serivise twabonye mushobora guhitamo:"
-        ]
-
-        for index, provider in enumerate(remaining, start=1):
-
-            line = f"{index}. {provider['name']}"
-
-            if provider.get("phone"):
-                line += f" - {provider['phone']}"
-            else:
-                line += " - Nta nimero dufite."
-
-            response.append(line)
-
-        response.append(
-            "\nHitamo undi utanga serivise ukoresheje nimero ye."
-        )
-
-        return "\n".join(response)
-
-    # --------------------------------------------------
-    # CONNECTION CONSENT
-    # --------------------------------------------------
-
-    def _handle_connection_consent(self, message):
-
-        answer = message.lower().strip()
-
-        yes_answers = [
-            "yego",
-            "ye",
-            "yes",
-            "ndabyemeye",
-            "ndemeye",
-            "ego"
-        ]
-
-        no_answers = [
-            "oya",
-            "no",
-            "simbishaka",
-            "oya rwose"
-        ]
+    def _handle_connection_consent(self, message: str) -> str:
+        yes_answers = ["yego", "ye", "yes", "ndabyemeye", "ndemeye", "ego"]
+        no_answers = ["oya", "no", "simbishaka", "oya rwose"]
 
         if matches(message, yes_answers):
-
             self.waiting_for_connection_consent = False
             self.waiting_for_service_completion = True
-
-            return (
-                f"Murakoze cyane. Nimero y'utanga serivise "
-                f"{self.selected_provider['name']} ni "
-                f"{self.selected_provider['phone']}. "
-                "Mushobora kumuhamagara mukamusobanurira serivise "
-                "mukeneye mukumvikana ku buryo muzayihabwa "
-                "n'ibiciro byayo. Murakoze gukoresha Duhuze, mugire umunsi mwiza!"
+            self.waiting_for_followup = True
+            p = self.selected_provider
+            rw_name = company_name_to_kinyarwanda(p["name"])
+            reply = (
+                f"Murakoze cyane! Nimero ya {p['name']} ni {p['phone']}. "
+                "Mushobora kubahamagara mukabavugisha kuri serivise mukeneye no ku giciro cyayo. "
+                "Niba hari ikindi kibazo cyangwa indi serivise mukeneye, ndi hano rwose!"
             )
+            spoken = (
+                f"Murakoze cyane! Nimero ya {rw_name} ni {p['phone']}. "
+                "Mushobora kubahamagara mukavugana neza. Niba hari ikindi kibazo mukeneye kumbaza, mumbwire."
+            )
+            return self._finalize_reply(reply, spoken)
 
         if matches(message, no_answers):
-
             self.waiting_for_connection_consent = False
+            return self._finalize_reply(self._offer_other_providers())
 
-            return self._offer_other_providers()
+        return self._finalize_reply("Ese murifuza ko mubahamagara (Yego cyangwa Oya), cyangwa mufite ikindi kibazo?")
 
-        return "Musubize Yego cyangwa Oya."
-
-    # --------------------------------------------------
-    # CHECK SERVICE COMPLETION
-    # --------------------------------------------------
-
-    def _check_service_completion(self, message):
-
-        answer = message.lower().strip()
-
-        yes_answers = [
-            "yego",
-            "yes",
-            "narayibonye",
-            "narahawe",
-            "ego"
-        ]
-
-        no_answers = [
-            "oya",
-            "no",
-            "sindayibona",
-            "sindahabwa"
-        ]
+    def _check_service_completion(self, message: str) -> str:
+        yes_answers = ["yego", "yes", "narayibonye", "narahawe", "ego"]
+        no_answers = ["oya", "no", "sindayibona", "sindahabwa"]
 
         if matches(message, yes_answers):
-
             self.waiting_for_service_completion = False
             self.review_step = "quality"
-
-            return (
-                "Ni byiza cyane! Twishimiye ko mwabonye serivise "
-                "mukeneye. Turifuza kumenya uko mwakiriye "
-                "serivise mwahawe.\n\n"
-                "Mwayihaye amanota angahe kuva kuri 1 kugeza kuri 5? "
-                "1 ni nabi cyane, 5 ni byiza cyane."
+            return self._finalize_reply(
+                "Ni byiza cyane! Twishimiye ko mwahawe serivise. "
+                "Mwayiha amanota angahe kuva kuri 1 kugeza kuri 5?"
             )
 
         if matches(message, no_answers):
-
             self.waiting_for_service_completion = False
-
-            return (
-                "Murakoze kutumenyesha. Ntimugire ikibazo. "
-                "Reka turebe niba hari abandi batanga serivise twabonye "
-                "bashobora kubafasha.\n\n"
+            return self._finalize_reply(
+                "Murakoze kutumenyesha. Ntimugire ikibazo, reka turebe abandi batanga serivise.\n\n"
                 + self._offer_other_providers()
             )
 
-        return (
-            "Ese mwamaze guhabwa serivise? "
-            "Musubize Yego cyangwa Oya."
-        )
+        return self._finalize_reply("Ese mwamaze guhabwa serivise? Musubize Yego cyangwa Oya.")
 
-    # --------------------------------------------------
-    # COLLECT PROVIDER REVIEW
-    # --------------------------------------------------
-
-    def _collect_review(self, message):
-
+    def _collect_review(self, message: str) -> str:
         rating_value = parse_number(message)
-        rating_match = (
-            rating_value
-            if rating_value in (1, 2, 3, 4, 5)
-            else None
-        )
+        rating_match = rating_value if rating_value in (1, 2, 3, 4, 5) else None
 
-        if self.review_step in [
-            "quality",
-            "reliability",
-            "communication"
-        ]:
-
+        if self.review_step in ("quality", "reliability", "communication"):
             if not rating_match:
-
-                return (
-                    "Mwatanga amanota ari hagati ya 1 na 5. "
-                    "Urugero: 4."
-                )
-
+                return self._finalize_reply("Mwatanga amanota ari hagati ya 1 na 5, urugero 4.")
             rating = int(rating_match)
-
             if self.review_step == "quality":
-
                 self.review_data["quality_rating"] = rating
                 self.review_step = "reliability"
-
-                return (
-                    "Murakoze. Utanga serivise yubahirije ibyo "
-                    "yabasezeranyije ku gihe no ku byo mwumvikanyeho? "
-                    "Mumuha amanota angahe kuva kuri 1 kugeza kuri 5?"
+                return self._finalize_reply(
+                    "Murakoze. Ese yubahirije igihe n'ibyo mwumvikanyeho? Mumuhaye amanota angahe kuva kuri 1 kugeza kuri 5?"
                 )
-
             if self.review_step == "reliability":
-
                 self.review_data["reliability_rating"] = rating
                 self.review_step = "communication"
-
-                return (
-                    "Murakoze. Uko utanga serivise yabavugishije "
-                    "n'uko yabasobanuriye serivise byari bimeze gute? "
-                    "Mumuha amanota angahe kuva kuri 1 kugeza kuri 5?"
+                return self._finalize_reply(
+                    "Murakoze. Uko yabavugishije byari bimeze bite? Mumuhaye amanota angahe kuva kuri 1 kugeza kuri 5?"
                 )
-
-            if self.review_step == "communication":
-
-                self.review_data["communication_rating"] = rating
-                self.review_step = "comment"
-
-                return (
-                    "Murakoze. Hari ikindi gitekerezo mwifuza "
-                    "kuduha kuri serivise mwahawe? "
-                    "Mushobora no gusubiza ngo Nta kindi."
-                )
+            self.review_data["communication_rating"] = rating
+            self.review_step = "comment"
+            return self._finalize_reply(
+                "Murakoze. Hari ikindi gitekerezo mwifuza gutanga kuri serivise mwahawe? Cyangwa muvuge ngo Nta kindi."
+            )
 
         if self.review_step == "comment":
-
-            comment = None if matches(message, [
-                "nta kindi",
-                "oya",
-                "ntacyo",
-                "no"
-            ]) else message
-
+            comment = None if matches(message, ["nta kindi", "oya", "ntacyo", "no"]) else message
             self.review_data["comment"] = comment
-
             return self._save_review()
 
-        return "Mbabarira, ongera utubwire."
+        return self._finalize_reply("Mbabarira, mwongere mutubwire.")
 
-    # --------------------------------------------------
-    # SAVE PROVIDER REVIEW
-    # --------------------------------------------------
-
-    def _save_review(self):
-
+    def _save_review(self) -> str:
         provider = self.selected_provider
-
         conn = get_conn()
-
         try:
-
-            service_row = conn.execute(
-                "SELECT id FROM services WHERE name = ?",
-                (self.service,)
-            ).fetchone()
-
+            service_row = conn.execute("SELECT id FROM services WHERE name = ?", (self.service,)).fetchone()
             service_id = service_row["id"] if service_row else None
-
             conn.execute(
                 """
                 INSERT INTO provider_reviews (
-                    provider_id,
-                    service_id,
-                    quality_rating,
-                    reliability_rating,
-                    communication_rating,
-                    comment,
-                    is_verified
+                    provider_id, service_id, quality_rating, reliability_rating,
+                    communication_rating, comment, is_verified
                 )
                 VALUES (?, ?, ?, ?, ?, ?, 0)
                 """,
@@ -1213,28 +931,21 @@ class ConversationManager:
                     self.review_data["quality_rating"],
                     self.review_data["reliability_rating"],
                     self.review_data["communication_rating"],
-                    self.review_data.get("comment")
-                )
+                    self.review_data.get("comment"),
+                ),
             )
-
             conn.commit()
-
         finally:
             conn.close()
 
-        average = (
+        avg = (
             self.review_data["quality_rating"]
             + self.review_data["reliability_rating"]
             + self.review_data["communication_rating"]
         ) / 3
-
         self.review_step = None
-
-        return (
-            "Murakoze cyane kuduha igitekerezo cyanyu. "
-            f"Amanota mwahaye {provider['name']} yabitswe neza. "
-            f"Impuzandengo y'amanota ni {average:.1f}/5. "
-            "Aya manota azabanza kugenzurwa mbere yo gukoreshwa "
-            "mu gutanga amanota yizewe kuri utanga serivise.\n\n"
-            + self._prompt_followup()
+        self.waiting_for_followup = True
+        return self._finalize_reply(
+            f"Murakoze cyane kuduha igitekerezo! Amanota {avg:.1f}/5 mwahaye {provider['name']} yabitswe neza. "
+            "Hari ikindi kibazo cyangwa serivise mwifuza?"
         )

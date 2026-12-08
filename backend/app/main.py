@@ -12,6 +12,8 @@ from pydantic import BaseModel
 from app.db import get_conn
 from app.matching import match_providers
 from app.ai.conversation import ConversationManager, SERVICE_QUESTIONS
+from app.ai.kinyarwanda_speech import to_spoken_kinyarwanda
+from app.ai.knowledge import ensure_database_seeded, get_program_services, get_subsidy_prices
 from app.ai.understanding import service_to_kinyarwanda, understand_request
 from app.services.soil import get_soil
 from app.services.telephony import (
@@ -45,55 +47,27 @@ _sessions: dict[str, ConversationManager] = {}
 
 
 def _make_spoken_reply(reply: str, cm: ConversationManager) -> str:
-    """Build warm, clear Kinyarwanda TTS text for basic phone speakers."""
-    if (
-        cm.waiting_for_provider_choice
-        and cm.matched_providers
-        and reply.startswith("Twabonye ")
-    ):
-        sector = cm.answers.get("sector") or ""
-        count = len(cm.matched_providers)
-        where = f" muri {sector}" if sector else ""
-        parts = [f"Twabonye abatanga serivise {count}{where}."]
-        for idx, p in enumerate(cm.matched_providers[:5], start=1):
-            name = p.get("name") or f"Utanga serivise wa {idx}"
-            price = p.get("price")
-            if price is not None:
-                parts.append(f"{idx}. {name}, igiciro ni amafaranga {int(price)}.")
-            else:
-                parts.append(f"{idx}. {name}.")
-        parts.append(
-            "Hitamo utanga serivise ukoresheje nimero ye, urugero rimwe, "
-            "cyangwa umbaze ikibazo kuri umwe muri bo."
-        )
-        return " ".join(parts)
-    if len(reply) > 360:
-        first_para = reply.split("\n\n")[0].strip()
-        if len(first_para) <= 320:
-            return first_para
-    return reply
+    """Build warm, clear Kinyarwanda TTS text with Kinyarwanda company names."""
+    if getattr(cm, "last_spoken_reply", None):
+        return cm.last_spoken_reply
+    return to_spoken_kinyarwanda(reply)
 
 
 @app.on_event("startup")
 def _prewarm_voice_models():
+    ensure_database_seeded()
+
     def _bg():
         try:
             if _tts_ready() and _asr_ready():
                 from app.ai.voice_service import synthesize_kinyarwanda_wav, warmup_models
                 warmup_models()
                 cm_tmp = ConversationManager()
-                synthesize_kinyarwanda_wav(cm_tmp.start())
+                synthesize_kinyarwanda_wav(_make_spoken_reply(cm_tmp.start(), cm_tmp))
                 synthesize_kinyarwanda_wav("Mwihangane, sinumvise neza. Mwongere muvuge.")
                 synthesize_kinyarwanda_wav(
-                    "Murakoze kuduha ayo makuru. Mbere yo gushaka abatanga serivise, "
-                    "twifuza kumenya amafaranga mwateganyije. Budget yanyu ni angahe mu mafaranga y'u Rwanda?"
+                    "Murakoze cyane kuvugana na Duhuze. Twishimiye kubafasha, mugire umunsi mwiza n'umusaruro mwiza!"
                 )
-                seen = set()
-                for qlist in SERVICE_QUESTIONS.values():
-                    for _, qtext in qlist:
-                        if qtext not in seen:
-                            seen.add(qtext)
-                            synthesize_kinyarwanda_wav(qtext)
         except Exception:
             pass
 
@@ -225,7 +199,7 @@ def chat_start(payload: ChatStartRequest | None = None):
     return {
         "session_id": session_id,
         "reply": reply,
-        "spoken_reply": reply,
+        "spoken_reply": _make_spoken_reply(reply, cm),
         "providers": [],
         "end_requested": cm.end_requested,
     }
@@ -240,8 +214,8 @@ def chat_message(payload: ChatMessageRequest):
             cm.start()
             _sessions[payload.session_id] = cm
     reply = cm.process_message(payload.message)
-    providers = cm.matched_providers if cm.waiting_for_provider_choice else []
-    call_done = bool(cm.end_requested or cm.waiting_for_service_completion)
+    providers = cm.matched_providers if (cm.waiting_for_provider_choice or cm.waiting_for_connection_consent) else []
+    call_done = bool(cm.end_requested)
     return {
         "session_id": payload.session_id,
         "reply": reply,
@@ -265,6 +239,7 @@ def understand(message: str):
 # ── Sectors ────────────────────────────────────────────────────────────────────
 @app.get("/sectors")
 def sectors():
+    ensure_database_seeded()
     conn = get_conn()
     try:
         rows = conn.execute(
@@ -278,12 +253,32 @@ def sectors():
 # ── Services ───────────────────────────────────────────────────────────────────
 @app.get("/services")
 def services():
+    ensure_database_seeded()
     conn = get_conn()
     try:
         return [
             r["name"]
             for r in conn.execute("SELECT name FROM services ORDER BY id")
         ]
+    finally:
+        conn.close()
+
+
+# ── Subsidies & Programs ───────────────────────────────────────────────────────
+@app.get("/subsidies")
+def subsidies():
+    conn = get_conn()
+    try:
+        return get_subsidy_prices(conn)
+    finally:
+        conn.close()
+
+
+@app.get("/programs")
+def programs():
+    conn = get_conn()
+    try:
+        return get_program_services(conn)
     finally:
         conn.close()
 
@@ -296,6 +291,7 @@ def providers_match(
     crop: str | None = None,
     limit: int = Query(3, ge=1, le=10),
 ):
+    ensure_database_seeded()
     conn = get_conn()
     try:
         return match_providers(conn, service, sector, limit, crop=crop)
