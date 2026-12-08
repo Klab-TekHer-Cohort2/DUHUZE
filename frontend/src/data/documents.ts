@@ -1,0 +1,73 @@
+import type { KnowledgeDocument } from '../types'
+
+export const sampleDocuments: KnowledgeDocument[] = [
+  {
+    id: 'DOC-0142',
+    name: 'Maize production guide - Rwanda.pdf',
+    category: 'Crop production',
+    source: 'Agricultural extension material (sample)',
+    language: 'Kinyarwanda',
+    uploadedAt: '2026-11-20T10:15:00',
+    status: 'Ready',
+    sizeKb: 2480,
+  },
+  {
+    id: 'DOC-0141',
+    name: 'Soil fertility practices.txt',
+    category: 'Soil management',
+    source: 'Demo knowledge archive',
+    language: 'English',
+    uploadedAt: '2026-11-19T14:42:00',
+    status: 'Ready',
+    sizeKb: 84,
+  },
+  {
+    id: 'DOC-0140',
+    name: 'Bean farming calendar.pdf',
+    category: 'Crop calendar',
+    source: 'District extension notes (sample)',
+    language: 'Kinyarwanda',
+    uploadedAt: '2026-11-18T09:08:00',
+    status: 'Ready',
+    sizeKb: 1320,
+  },
+  {
+    id: 'DOC-0139',
+    name: 'Crop insurance information.docx',
+    category: 'Financial services',
+    source: 'Partner information (sample)',
+    language: 'English',
+    uploadedAt: '2026-11-17T16:30:00',
+    status: 'Processing',
+    sizeKb: 640,
+  },
+  {
+    id: 'DOC-0138',
+    name: 'Market price reporting guide.pdf',
+    category: 'Markets',
+    source: 'Demo knowledge archive',
+    language: 'English',
+    uploadedAt: '2026-11-16T11:55:00',
+    status: 'Uploaded',
+    sizeKb: 1980,
+  },
+  {
+    id: 'DOC-0137',
+    name: 'Compost preparation notes.txt',
+    category: 'Soil management',
+    source: 'Community training material (sample)',
+    language: 'Kinyarwanda',
+    uploadedAt: '2026-11-14T08:20:00',
+    status: 'Failed',
+    sizeKb: 42,
+  },
+]
+
+export const documentCategories = [
+  'Crop production',
+  'Crop calendar',
+  'Soil management',
+  'Financial services',
+  'Markets',
+  'Other',
+]

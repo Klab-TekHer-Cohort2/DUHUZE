@@ -1,0 +1,16 @@
+{
+  "name": "DUHUZE",
+  "short_name": "DUHUZE",
+  "description": "Connecting Farmers to Knowledge and Opportunities",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#fbf9f5",
+  "theme_color": "#124626",
+  "icons": [
+    {
+      "src": "/favicon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml"
+    }
+  ]
+}
