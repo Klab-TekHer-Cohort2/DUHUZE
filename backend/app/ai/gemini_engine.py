@@ -1,4 +1,3 @@
-
 import os
 import time
 import json
@@ -10,7 +9,7 @@ from google.genai import types
 
 
 # ==========================================
-# 1. LOAD API KEY
+# 1. LOAD API KEY (OPTIONAL)
 # ==========================================
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
@@ -20,26 +19,22 @@ load_dotenv(dotenv_path=ENV_FILE)
 
 API_KEY = os.getenv("GEMINI_API_KEY")
 
-if not API_KEY:
-    raise ValueError(
-        "GEMINI_API_KEY not found. Check your project .env file."
-    )
-
-
 # ==========================================
-# 2. CONNECT TO GEMINI
+# 2. CONNECT TO GEMINI (IF KEY CONFIGURED)
 # ==========================================
 
-MODEL_NAME = "gemini-3.5-flash"
+MODEL_NAME = os.getenv("GEMINI_MODEL", "gemini-2.5-flash")
 
-client = genai.Client(
-    api_key=API_KEY,
-    http_options=types.HttpOptions(
-        timeout=30000,
-        retry_options=types.HttpRetryOptions(
-            attempts=1
-        )
+client = (
+    genai.Client(
+        api_key=API_KEY,
+        http_options=types.HttpOptions(
+            timeout=10000,
+            retry_options=types.HttpRetryOptions(attempts=1),
+        ),
     )
+    if API_KEY
+    else None
 )
 
 
@@ -55,6 +50,8 @@ def understand_farmer_message(
     Understand the farmer's intention and extract
     agricultural information in structured JSON.
     """
+    if client is None:
+        return None
 
     prompt = f"""
 You are the understanding engine of Duhuze,
@@ -150,7 +147,7 @@ JSON:
             )
 
             if attempt == 0:
-                time.sleep(2)
+                time.sleep(0.5)
 
     return None
 
@@ -167,6 +164,8 @@ def generate_response(
     """
     Generate a natural and polite response in Kinyarwanda.
     """
+    if client is None:
+        return None
 
     prompt = f"""
 {system_instruction}
@@ -217,6 +216,6 @@ DUHUZE RESPONSE:
             )
 
             if attempt == 0:
-                time.sleep(2)
+                time.sleep(0.5)
 
     return None

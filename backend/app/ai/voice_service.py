@@ -34,7 +34,7 @@ _asr_model = None
 
 _tts_cache_lock = threading.Lock()
 _tts_cache: OrderedDict[tuple[str, int, float], bytes] = OrderedDict()
-_TTS_CACHE_MAX = 128
+_TTS_CACHE_MAX = 512
 
 
 def _get_tts():
@@ -106,7 +106,7 @@ def warmup_models():
     _get_asr()
 
 
-def _split_sentences(text: str, max_chars: int = 180):
+def _split_sentences(text: str, max_chars: int = 240):
     """Split long Kinyarwanda text into clean sentence chunks for FlexTTS."""
     parts = [p.strip() for p in re.split(r"(?<=[.!?])\s+|\n+", text.strip()) if p.strip()]
     chunks = []
@@ -132,7 +132,8 @@ def synthesize_kinyarwanda_wav(
     if not text or not text.strip():
         raise ValueError("Text cannot be empty.")
 
-    cache_key = (text.strip(), int(speaker_id), round(float(length_scale), 2))
+    normalized_text = re.sub(r"\s+", " ", text.strip())
+    cache_key = (normalized_text, int(speaker_id), round(float(length_scale), 2))
     with _tts_cache_lock:
         cached = _tts_cache.get(cache_key)
         if cached is not None:
@@ -141,10 +142,10 @@ def synthesize_kinyarwanda_wav(
 
     model, text_to_sequence = _get_tts()
     speaker = torch.LongTensor([int(speaker_id)])
-    pause = np.zeros(int(TTS_SAMPLE_RATE * 0.2), dtype=np.float32)
+    pause = np.zeros(int(TTS_SAMPLE_RATE * 0.12), dtype=np.float32)
 
     audio_segments = []
-    for chunk in _split_sentences(text):
+    for chunk in _split_sentences(normalized_text):
         tokens = text_to_sequence(chunk, norm=True)
         if not tokens:
             continue
@@ -226,7 +227,7 @@ def transcribe_kinyarwanda_audio(audio_bytes: bytes) -> str:
             inputs.input_features,
             language="sw",
             task="transcribe",
-            max_new_tokens=28,
+            max_new_tokens=48,
             num_beams=1,
             do_sample=False,
         )

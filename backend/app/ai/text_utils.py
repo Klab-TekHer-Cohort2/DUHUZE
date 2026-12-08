@@ -94,24 +94,41 @@ _KNOWN_NUMBER_WORDS = (
     + ["igihumbi", "gihumbi", "makumyabiri", "ijana", "mirongo", "magana", "igice"]
 )
 
+_NON_NUMBER_WORDS = {
+    "ibigori", "igori", "ibirayi", "ikirayi", "ibishyimbo", "igishyimbo",
+    "imbuto", "ifumbire", "imyumbati", "umuceri", "ingano", "umurenge",
+    "umurima", "umusaruro", "ubutaka", "ikirere", "imvura", "imashini",
+    "ikibazo", "serivise", "serivisi", "igiciro", "ibiciro", "ubufasha",
+}
+
+_ASR_NUMBER_TYPOS = {
+    "ibiyumbi": "ibihumbi",
+    "ishumi": "icumi",
+}
+
 
 def _fuzzy_number_token(token: str) -> str:
     """Map slight Whisper ASR misspellings (e.g. ibiyumbi -> ibihumbi, ishumi -> icumi)."""
+    if token in _ASR_NUMBER_TYPOS:
+        return _ASR_NUMBER_TYPOS[token]
     if (
         token in UNITS
         or token in SCALES
         or token in ("igihumbi", "gihumbi", "makumyabiri", "ijana", "mirongo", "magana", "igice")
-        or len(token) < 4
+        or token in _NON_NUMBER_WORDS
+        or len(token) < 5
     ):
         return token
     best_word = token
     best_score = 0.0
     for candidate in _KNOWN_NUMBER_WORDS:
+        if abs(len(token) - len(candidate)) > 1:
+            continue
         score = SequenceMatcher(None, token, candidate).ratio()
         if score > best_score:
             best_score = score
             best_word = candidate
-    return best_word if best_score >= 0.78 else token
+    return best_word if best_score >= 0.84 else token
 
 
 def _words_to_number(text):

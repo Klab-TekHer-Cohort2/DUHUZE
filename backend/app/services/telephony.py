@@ -78,7 +78,8 @@ def handle_africastalking_webhook(
     else:
         reply = "Mwihangane, sinumvise neza. Mwongere muvuge."
 
-    play_url = escape(_tts_url(base_url, reply[:280]))
+    spoken = getattr(cm, "last_spoken_reply", None) or reply
+    play_url = escape(_tts_url(base_url, spoken))
 
     if cm.end_requested:
         end_call_session(session_id)
@@ -117,7 +118,8 @@ def handle_twilio_webhook(
     else:
         reply = "Mwihangane, sinumvise neza. Mwongere muvuge."
 
-    play_url = escape(_tts_url(base_url, reply[:280]))
+    spoken = getattr(cm, "last_spoken_reply", None) or reply
+    play_url = escape(_tts_url(base_url, spoken))
 
     if cm.end_requested:
         end_call_session(call_sid)

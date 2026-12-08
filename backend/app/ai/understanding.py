@@ -6,15 +6,18 @@ SERVICE_KEYWORDS = [
     (
         "Seeds and Fertilizers",
         [
-            "imbuto", "mbuto", "ifumbire", "fumbire", "nkunganire",
-            "imbuto zindobanure", "seed", "seeds", "fertilizer", "fertilizers",
+            "imbuto", "mbuto", "ifumbire", "fumbire", "nkunganire", "inyongeramusaruro",
+            "iyongeramusaruro", "imbuto zindobanure", "seed", "seeds", "fertilizer",
+            "fertilizers", "dap", "dape", "urea", "irya", "npk", "haraka", "emfagm",
+            "emufagemu", "eastern seed", "tubura", "hw 301", "hw 300", "rhmh", "peka",
+            "774", "775", "agronome",
         ],
     ),
     (
         "Irrigation Services",
         [
             "kuhira", "kwuhira", "uhira", "amazi", "imiyoboro",
-            "irrigation", "pompe", "pumps",
+            "irrigation", "pompe", "pumps", "saip", "sayipe", "rab", "rabe",
         ],
     ),
     (
@@ -22,14 +25,15 @@ SERVICE_KEYWORDS = [
         [
             "gutegura umurima", "untegurira umurima", "tegura umurima",
             "guhinga", "hinga", "guhingisha", "hingisha", "imashini ihinga",
-            "turagiteri", "tractor", "land preparation", "ploughing", "plowing",
+            "imashini", "turagiteri", "tractor", "land preparation", "ploughing",
+            "plowing", "gusanza", "mazutu", "diesel", "habineza", "mechanization",
         ],
     ),
     (
         "Pest and Disease Control",
         [
-            "udukoko", "indwara", "imiti", "umuti", "gutera imiti",
-            "kurwanya", "nematode", "inyenzi", "pest", "pests", "disease",
+            "udukoko", "ubukoko", "indwara", "imiti", "umuti", "gutera imiti",
+            "kurwanya", "ibyonnyi", "nematode", "inyenzi", "pest", "pests", "disease",
         ],
     ),
     (
@@ -42,7 +46,7 @@ SERVICE_KEYWORDS = [
     (
         "Post-Harvest Services",
         [
-            "kumisha", "umisha", "kumishiriza", "nakumishiriza",
+            "kumisha", "umisha", "kumishiriza", "nakumishiriza", "ubwanikiro",
             "kubika umusaruro", "ubuhunikiro", "guhunikira", "gutunganya umusaruro",
             "post-harvest", "post harvest", "processing", "drying", "storage",
         ],
@@ -51,7 +55,8 @@ SERVICE_KEYWORDS = [
         "Transportation and Market Services",
         [
             "gutwara", "twara", "intwarira", "gutwarira", "imodoka",
-            "transport", "kugeza ku isoko", "isoko", "kugurisha", "market",
+            "transport", "kugeza ku isoko", "isoko", "kugurisha", "kugura umusaruro",
+            "abaguzi", "umuguzi", "bagura", "market",
         ],
     ),
 ]
@@ -95,13 +100,13 @@ SECTOR_ALIASES = {
 }
 
 SERVICE_KINYARWANDA = {
-    "Land Preparation": "gutegura umurima",
+    "Land Preparation": "gutegura umurima n'imashini zihinga",
     "Seeds and Fertilizers": "imbuto n'ifumbire",
     "Irrigation Services": "kuhira imyaka",
     "Pest and Disease Control": "kurwanya udukoko n'indwara",
     "Harvesting Services": "gusarura",
-    "Post-Harvest Services": "gufata neza umusaruro",
-    "Transportation and Market Services": "gutwara no gucuruza umusaruro",
+    "Post-Harvest Services": "gufata neza no kubika umusaruro",
+    "Transportation and Market Services": "gutwara no kugurisha umusaruro ku isoko",
 }
 
 
@@ -114,7 +119,6 @@ def understand_request(message):
     Understand a farmer's agricultural service request
     in Kinyarwanda or English.
     """
-
     text = re.sub(r"[^\w\s'-]", " ", (message or "").lower())
     text = re.sub(r"\s+", " ", text).strip()
 
@@ -124,11 +128,15 @@ def understand_request(message):
         "sector": None,
     }
 
-    # 1. Identify agricultural service
+    # 1. Identify agricultural service (check Transportation/Market if explicitly selling/buying harvest)
     for service_name, keywords in SERVICE_KEYWORDS:
         if any(word in text for word in keywords):
             result["service"] = service_name
             break
+
+    # Disambiguate "Tubura" + "kugurisha / bagura umusaruro / isoko" -> Market service
+    if any(w in text for w in ["kugurisha", "bagura", "abaguzi", "umuguzi", "isoko", "gutwara"]):
+        result["service"] = "Transportation and Market Services"
 
     # 2. Identify crop
     for crop_name, keywords in CROP_KEYWORDS:
@@ -164,3 +172,41 @@ def understand_request(message):
             result["sector"] = best_sector
 
     return result
+
+
+def detect_topics(message: str) -> dict[str, bool]:
+    """Fast local detection of specific farmer question topics."""
+    low = (message or "").lower()
+    return {
+        "weather": any(w in low for w in ["ikirere", "imvura", "izuba", "ubushyuhe", "weather", "umuyaga", "izagwa"]),
+        "soil": any(w in low for w in ["ubutaka", "soil", "ph", "uburumbuke"]),
+        "nkunganire": any(w in low for w in ["nkunganire", "774", "kwiyandikisha", "agronome", "subsidy", "inkunga"]),
+        "fertilizer": any(w in low for w in ["ifumbire", "fumbire", "dap", "dape", "urea", "irya", "npk", "umufuka"]),
+        "seed_prices": any(w in low for w in ["ubwoko bw'imbuto", "imbuto zigura", "igiciro cy'imbuto", "hw 301", "hw 300", "rhmh", "peka", "soya"]),
+        "price": any(w in low for w in ["igiciro", "ibiciro", "angahe", "amafaranga", "kugura", "gura", "bisaba angahe", "bitwara angahe", "batwara angahe", "bishyura"]),
+        "connect": any(
+            w in low
+            for w in [
+                "nyihuza", "duhuze na", "mpa nimero", "mpereza nimero", "nimero ya", "telefoni ya",
+                "ndamuhisemo", "nhisemo", "hitamo", "ndashaka kuvugana", "ndifuza kuvugana",
+                "muhamagare", "kumuhamagara", "connect", "nimero ye",
+            ]
+        ),
+        "services_overview": any(
+            w in low
+            for w in [
+                "mufasha iki", "mutanga izihe serivise", "izihe serivisi", "serivise mutanga",
+                "duhuze ikora iki", "duhuze ni iki", "mushobora kumfasha iki",
+            ]
+        ),
+        "greeting": any(w in low for w in ["muraho", "mwaramutse", "mwiriwe", "amakuru", "bite", "hello", "hi"]),
+        "question": "?" in low or any(
+            w in low
+            for w in [
+                "ese", "nde", "iki", "angahe", "hehe", "ryari", "gute", "ite", "bate",
+                "bimeze", "ibikoresho", "ubumenyi", "ubushobozi", "yagenzuwe", "amanota",
+                "ibitekerezo", "akorera", "bakorera", "sobanura", "mubwire", "mumbwire",
+                "bishoboka", "izihe", "uwuhe", "akahe", "ni iki", "bisaba",
+            ]
+        ),
+    }
